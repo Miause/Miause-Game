@@ -1,66 +1,31 @@
-// Miause service worker — önce internet, yoksa önbellek.
-// Böylece Netlify'a yeni sürüm yüklendiğinde oyuncular hemen yeni oyunu görür,
-// internet yokken de son açılan sürüm çalışmaya devam eder.
-// Not: Bundan sonraki güncellemelerde bu dosyayı değiştirmen GEREKMEZ.
-const CACHE_NAME = "miause-pwa-v3";
-const APP_SHELL = ["./", "./index.html", "./manifest.webmanifest", "./icon.svg", "./apple-touch-icon.png"];
-
-self.addEventListener("install", event => {
-  event.waitUntil(
-    caches.open(CACHE_NAME)
-      .then(cache => cache.addAll(APP_SHELL.map(u => new Request(u, { cache: "reload" }))))
-      .catch(() => {})
-      .then(() => self.skipWaiting())
-  );
+/* Miause servis çalışanı: oyunu telefona uygulama gibi kurar ve internet yokken de açar.
+   Oyun sayfası her açılışta önce internetten istenir (yeni sürüm hemen gelsin), internet yoksa kayıtlı kopya açılır. */
+const CACHE = 'miause-v25';
+const CORE = ['./', './index.html', './manifest.webmanifest', './icon-192.png', './icon-512.png', './icon-maskable-512.png'];
+self.addEventListener('install', e => {
+  e.waitUntil(caches.open(CACHE).then(c => Promise.all(CORE.map(u => c.add(u).catch(() => null)))).then(() => self.skipWaiting()));
 });
-
-self.addEventListener("activate", event => {
-  const done = (async () => {
-    const keys = await caches.keys();
-    const old = keys.filter(key => key !== CACHE_NAME);
-    await Promise.all(old.map(key => caches.delete(key)));
-    await self.clients.claim();
-    return old.some(key => key.startsWith("miause-pwa-"));
-  })();
-  event.waitUntil(done.catch(() => {}));
-  // Eski (önce-önbellek çalışan) sürümden geçiliyorsa açık sayfayı bir kez yenile ki yeni oyun hemen gelsin.
-  // (Etkinleşme bittikten sonra yapılır; içeride beklenirse sayfa kilitlenir.)
-  done.then(upgraded => {
-    if (!upgraded) return;
-    setTimeout(() => {
-      self.clients.matchAll({ type: "window" })
-        .then(wins => wins.forEach(w => { try { w.navigate(w.url).catch(() => {}); } catch (e) {} }))
-        .catch(() => {});
-    }, 50);
-  }).catch(() => {});
+self.addEventListener('activate', e => {
+  e.waitUntil(caches.keys().then(ks => Promise.all(ks.filter(k => k.startsWith('miause-') && k !== CACHE).map(k => caches.delete(k)))).then(() => self.clients.claim()));
 });
-
-function fromNetwork(request) {
-  return fetch(request).then(response => {
-    if (response && response.ok && response.type === "basic") {
-      const copy = response.clone();
-      caches.open(CACHE_NAME).then(cache => cache.put(request, copy)).catch(() => {});
-    }
-    return response;
-  });
+function netFirst(req, key) {
+  return fetch(req).then(r => { if (r && r.ok) { const c = r.clone(); caches.open(CACHE).then(ca => ca.put(key || req, c)); } return r; })
+    .catch(() => caches.match(key || req).then(r => r || caches.match('./index.html') || caches.match('./')));
 }
-
-self.addEventListener("fetch", event => {
-  const request = event.request;
-  if (request.method !== "GET" || new URL(request.url).origin !== self.location.origin) return;
-
-  event.respondWith((async () => {
-    const net = fromNetwork(request);
-    net.catch(() => {});
-    // İnternet çok yavaşsa 6 saniye sonra önbellekteki sürümü aç.
-    const slow = new Promise(resolve => setTimeout(resolve, 6000, null));
-    try {
-      const r = await Promise.race([net, slow]);
-      if (r) return r;
-    } catch (e) {}
-    const cached = await caches.match(request, { ignoreSearch: request.mode === "navigate" })
-      || (request.mode === "navigate" ? await caches.match("./index.html") : null);
-    if (cached) return cached;
-    return net; // önbellekte yoksa internet cevabını beklemeye devam et
-  })());
+function staleRevalidate(req) {
+  return caches.open(CACHE).then(ca => ca.match(req).then(hit => {
+    const net = fetch(req).then(r => { if (r && (r.ok || r.type === 'opaque')) ca.put(req, r.clone()); return r; }).catch(() => hit);
+    return hit || net;
+  }));
+}
+self.addEventListener('fetch', e => {
+  const req = e.request; if (req.method !== 'GET') return;
+  const u = new URL(req.url);
+  if (u.origin === location.origin) {
+    if (req.mode === 'navigate' || u.pathname.endsWith('/') || u.pathname.endsWith('.html')) { e.respondWith(netFirst(req, './index.html')); return; }
+    e.respondWith(netFirst(req)); return;
+  }
+  /* bağlantı kitaplığı (Supabase) gibi sabit dosyalar: önce kayıtlı kopya, arkada güncelle */
+  if (u.hostname === 'cdn.jsdelivr.net' || u.hostname === 'fonts.googleapis.com' || u.hostname === 'fonts.gstatic.com') { e.respondWith(staleRevalidate(req)); return; }
+  /* Supabase verileri, YouTube, Spotify vb.: her zaman internetten */
 });
